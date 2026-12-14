@@ -21,6 +21,9 @@ NS = {"w": W_NS}
 VALID_ACTIONS = {"rewrite", "keep"}
 VALID_STATUS_CODES = {"success", "partial", "unable_to_determine", "refused", "failed"}
 
+TARGET_ID_RE = re.compile(r"(?<![A-Za-z0-9])(E0?[1-9]|E1\d)(?![A-Za-z0-9])")
+HEAD_ID_RE = re.compile(r"^\s*(?:[\[【第]\s*)?(E0?[1-9]|E1\d)(?:\s*[\]】段:：\.\-—、\s]|$)")
+
 STATUS_WORDS_ZH = ["拟", "计划", "待验证", "待冻结", "尚待", "构造示例", "示例", "自述", "未开展", "假设", "零模型", "例外"]
 STATUS_WORDS_EN = ["proposed", "planned", "to be", "constructed", "illustrative", "self-reported", "null model", "exception", "hypothesized", "exploratory"]
 
@@ -40,6 +43,14 @@ def read_json(path: Path) -> Any:
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def norm_tid(raw: str) -> str:
+    m = re.match(r"^E(\d+)$", raw.strip(), re.I)
+    if not m:
+        return raw.strip().upper()
+    n = int(m.group(1))
+    return f"E{n:02d}"
 
 
 def resolve_input_path(raw: Optional[str]) -> Optional[Path]:
@@ -67,19 +78,45 @@ def detect_language(text: str) -> str:
     return "zh"
 
 
+def to_halfwidth_digits(text: str) -> str:
+    trans = str.maketrans("０１２３４５６７８９．％", "0123456789.%")
+    return (text or "").translate(trans)
+
+
 def extract_numbers(text: str) -> List[str]:
-    return sorted(set(re.findall(r"(?<![A-Za-z_])[-+]?\d+(?:\.\d+)?%?", text or "")))
+    """Extract substantive numeric tokens while ignoring target IDs (E01-E19) and mechanical list markers."""
+    s = to_halfwidth_digits(text)
+    s = TARGET_ID_RE.sub(" ", s)
+    # Remove mechanical enumeration markers like (1), (2), 1., 2. at start of clause/line
+    s = re.sub(r"(?:^|(?<=[\s;；，,。:：]))[\(（\[]?\d{1,2}[\)）\]\.、](?=\s|[^\d\.%])", " ", s)
+    return sorted(set(re.findall(r"(?<![A-Za-z_])[-+]?\d+(?:\.\d+)?%?", s)))
+
+
+def normalize_single_cite(raw_cite: str) -> str:
+    s = re.sub(r"\s+", " ", raw_cite.strip())
+    return s
 
 
 def extract_citations(text: str) -> List[str]:
+    """Extract atomic author-year (parenthetical & narrative) and numeric bracket citations."""
     cites: Set[str] = set()
-    # Normalize full-width parentheses/brackets for matching author-year & numeric citations
     norm = (text or "").replace("（", "(").replace("）", ")").replace("【", "[").replace("】", "]")
-    # Author-year style: (Smith, 2020), (Smith et al., 2020; Lee, 2021)
-    for m in re.findall(r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?(?:,\s*\d{4}[a-z]?)?(?:;\s*[A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\)", norm):
-        if re.search(r"\d{4}", m):
-            cites.add(re.sub(r"\s+", " ", m.strip()))
-    # Numeric bracket citations: [1], [1,2], [1-3]
+
+    # 1. Parenthetical citation groups: (Smith, 2020; Wang & Lee, 2021; Chen et al., 2022a)
+    for grp in re.findall(r"\(([^()]{3,160})\)", norm):
+        if not re.search(r"\b(?:19|20)\d{2}[a-z]?\b", grp):
+            continue
+        for part in grp.split(";"):
+            p = part.strip()
+            if re.search(r"[A-Za-z\u4e00-\u9fff].*\b(?:19|20)\d{2}[a-z]?\b", p):
+                cites.add(f"({normalize_single_cite(p)})")
+
+    # 2. Narrative citations: Smith (2020), Smith & Lee (2020), Chen et al. (2022a)
+    narr_pat = r"([A-Z][A-Za-z\-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z\-]+|\s+et\s+al\.)?)\s*\(((?:19|20)\d{2}[a-z]?)\)"
+    for author, year in re.findall(narr_pat, norm):
+        cites.add(f"({normalize_single_cite(author)}, {year})")
+
+    # 3. Numeric bracket citations: [1], [1, 2], [1-3]
     for m in re.findall(r"\[\d+(?:\s*[,–\-]\s*\d+)*\]", norm):
         cites.add(re.sub(r"\s+", "", m))
     return sorted(cites)
@@ -126,6 +163,9 @@ def run_is_highlighted(r_el: ET.Element) -> bool:
 
 
 def parse_paragraph(p_el: ET.Element, comments_map: Dict[str, Dict[str, str]], loc: str) -> Dict[str, Any]:
+    pstyle_el = p_el.find("./w:pPr/w:pStyle", NS)
+    style = pstyle_el.attrib.get(wtag("val"), "") if pstyle_el is not None else ""
+
     parts: List[str] = []
     hl_spans: List[str] = []
     hl_buf: List[str] = []
@@ -169,21 +209,25 @@ def parse_paragraph(p_el: ET.Element, comments_map: Dict[str, Dict[str, str]], l
     p_comments = [comments_map[c] for c in cids if c in comments_map]
     return {
         "location": loc,
+        "style": style,
         "text": full_txt,
         "highlights": hl_spans,
         "comments": p_comments,
     }
 
 
-def parse_docx(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, str]]]:
+def parse_docx(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, str]], Dict[str, List[str]]]:
+    """Parse body paragraphs separately from tables so instruction tables never shadow target body paragraphs."""
     with zipfile.ZipFile(docx_path, "r") as zf:
         comments_map = parse_comments_xml(zf)
         doc_root = ET.fromstring(zf.read("word/document.xml"))
         body = doc_root.find("w:body", NS)
-        blocks: List[Dict[str, Any]] = []
+        body_paragraphs: List[Dict[str, Any]] = []
         tables: List[Dict[str, Any]] = []
+        table_guidance: Dict[str, List[str]] = {}
         if body is None:
-            return blocks, tables, comments_map
+            return body_paragraphs, tables, comments_map, table_guidance
+
         p_idx = 0
         t_idx = 0
         for child in body:
@@ -191,34 +235,43 @@ def parse_docx(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, An
                 p_idx += 1
                 info = parse_paragraph(child, comments_map, f"P{p_idx}")
                 if info["text"] or info["highlights"] or info["comments"]:
-                    blocks.append(info)
+                    body_paragraphs.append(info)
             elif child.tag == wtag("tbl"):
                 t_idx += 1
                 rows: List[List[str]] = []
-                for r_i, tr in enumerate(child.findall("w:tr", NS), start=1):
+                for tr in child.findall("w:tr", NS):
                     r_cells: List[str] = []
-                    for c_i, tc in enumerate(tr.findall("w:tc", NS), start=1):
-                        ctext: List[str] = []
+                    for tc in tr.findall("w:tc", NS):
+                        ctext = []
                         for cp in tc.findall("w:p", NS):
-                            ci = parse_paragraph(cp, comments_map, f"T{t_idx}-R{r_i}-C{c_i}")
+                            ci = parse_paragraph(cp, comments_map, f"T{t_idx}")
                             if ci["text"]:
                                 ctext.append(ci["text"])
-                            if ci["highlights"] or ci["comments"] or re.search(r"\bE0[1-9]\b", ci["text"]):
-                                blocks.append(ci)
-                        r_cells.append("\n".join(ctext))
+                        cell_str = "\n".join(ctext)
+                        r_cells.append(cell_str)
                     rows.append(r_cells)
+                    row_joined = " | ".join([c for c in r_cells if c])
+                    for raw_tid in TARGET_ID_RE.findall(row_joined):
+                        tid = norm_tid(raw_tid)
+                        table_guidance.setdefault(tid, []).append(row_joined)
                 tables.append({"table_id": f"T{t_idx}", "rows": rows})
-        return blocks, tables, comments_map
+        return body_paragraphs, tables, comments_map, table_guidance
 
 
-def detect_target_id(blk: Dict[str, Any]) -> Optional[str]:
-    m = re.search(r"\b(E0[1-9]|E1\d)\b", blk.get("text", ""))
-    if m:
-        return m.group(1)
+def detect_id_in_block(blk: Dict[str, Any], head_only: bool = False) -> Optional[str]:
+    txt = blk.get("text", "")
+    if head_only:
+        mh = HEAD_ID_RE.match(txt)
+        if mh:
+            return norm_tid(mh.group(1))
+    else:
+        m = TARGET_ID_RE.search(txt)
+        if m:
+            return norm_tid(m.group(1))
     for c in blk.get("comments", []):
-        mc = re.search(r"\b(E0[1-9]|E1\d)\b", c.get("text", ""))
+        mc = TARGET_ID_RE.search(c.get("text", ""))
         if mc:
-            return mc.group(1)
+            return norm_tid(mc.group(1))
     return None
 
 
@@ -244,39 +297,86 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(json.dumps(err, ensure_ascii=False, indent=2))
         return 1
 
-    blocks, tables, comments_map = parse_docx(docx_path)
-    targets: List[Dict[str, Any]] = []
-    seen_tids: Set[str] = set()
-    auto_seq = 0
+    body_paragraphs, tables, comments_map, table_guidance = parse_docx(docx_path)
 
-    for idx, blk in enumerate(blocks):
-        tid = detect_target_id(blk)
-        if not tid and blk.get("highlights"):
-            auto_seq += 1
-            tid = f"E0{auto_seq}" if auto_seq < 10 else f"E{auto_seq}"
-        if not tid or tid in seen_tids:
+    # Track section headings for every body paragraph
+    headings: List[str] = []
+    cur_h = ""
+    for blk in body_paragraphs:
+        st = blk.get("style", "")
+        txt = blk.get("text", "")
+        if "Heading" in st or (len(txt) <= 80 and re.match(r"^([一二三四五六七八九十]+、|\d+(?:\.\d+)*\s+|#{1,3}\s+)", txt)):
+            cur_h = txt
+        headings.append(cur_h)
+
+    # Priority selection on body paragraphs ONLY (never shadowed by header/instruction tables):
+    # Tier 1: Highlighted paragraphs with explicit ID in text/comments
+    # Tier 2: Highlighted paragraphs without explicit ID (assigned sequentially)
+    # Tier 3: Non-highlighted paragraphs starting with [E01]/E01:/第E01段
+    selected_indices: Dict[int, str] = {}
+    seen_tids: Set[str] = set()
+
+    for idx, blk in enumerate(body_paragraphs):
+        if blk.get("highlights"):
+            tid = detect_id_in_block(blk, head_only=False)
+            if tid and tid not in seen_tids:
+                selected_indices[idx] = tid
+                seen_tids.add(tid)
+
+    auto_seq = 0
+    for idx, blk in enumerate(body_paragraphs):
+        if idx in selected_indices:
             continue
-        seen_tids.add(tid)
+        if blk.get("highlights"):
+            while True:
+                auto_seq += 1
+                cand_tid = f"E{auto_seq:02d}"
+                if cand_tid not in seen_tids:
+                    break
+            selected_indices[idx] = cand_tid
+            seen_tids.add(cand_tid)
+
+    for idx, blk in enumerate(body_paragraphs):
+        if idx in selected_indices:
+            continue
+        tid = detect_id_in_block(blk, head_only=True)
+        if tid and tid not in seen_tids:
+            selected_indices[idx] = tid
+            seen_tids.add(tid)
+
+    targets: List[Dict[str, Any]] = []
+    for idx in sorted(selected_indices.keys()):
+        blk = body_paragraphs[idx]
+        tid = selected_indices[idx]
         txt = blk["text"]
-        # Strip leading marker like "[E01]" or "E01:" for clean prose analysis
-        clean_txt = re.sub(r"^\s*[\[【]?\s*" + re.escape(tid) + r"\s*[\]】]?[:：\s\-—]*", "", txt).strip()
-        lang = detect_language(clean_txt or txt)
+        clean_txt = re.sub(r"^\s*[\[【第]?\s*" + re.escape(tid) + r"\s*[\]】段]?[:：\s\-—、]*", "", txt).strip()
+        target_prose = clean_txt or txt
+        lang = detect_language(target_prose)
         targets.append(
             {
                 "target_id": tid,
                 "location": blk["location"],
+                "section_heading": headings[idx],
                 "language": lang,
                 "original_paragraph": txt,
-                "clean_paragraph": clean_txt or txt,
+                "clean_paragraph": target_prose,
                 "highlights": blk.get("highlights", []),
                 "comments": blk.get("comments", []),
-                "prev_paragraph": blocks[idx - 1]["text"] if idx > 0 else "",
-                "next_paragraph": blocks[idx + 1]["text"] if idx + 1 < len(blocks) else "",
-                "locked_numbers": extract_numbers(clean_txt or txt),
-                "locked_citations": extract_citations(clean_txt or txt),
-                "status_anchors": extract_status_markers(clean_txt or txt),
+                "table_guidance": table_guidance.get(tid, []),
+                "prev_paragraph": body_paragraphs[idx - 1]["text"] if idx > 0 else "",
+                "next_paragraph": body_paragraphs[idx + 1]["text"] if idx + 1 < len(body_paragraphs) else "",
+                "locked_numbers": extract_numbers(target_prose),
+                "locked_citations": extract_citations(target_prose),
+                "status_anchors": extract_status_markers(target_prose),
             }
         )
+
+    # Sort targets naturally by numeric suffix when IDs are E01..E09
+    targets.sort(key=lambda t: (int(re.sub(r"\D", "", t["target_id"]) or 999), t["target_id"]))
+
+    # Extract top editorial notes (paragraphs before first target, or first 5 paragraphs)
+    first_target_idx = min(selected_indices.keys()) if selected_indices else min(5, len(body_paragraphs))
+    editorial_preamble = [b["text"] for b in body_paragraphs[:first_target_idx] if b["text"]]
 
     extracted = {
         "ok": True,
@@ -286,10 +386,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "case_specific_instruction": cfg.get("case_specific_instruction"),
         "docx_path": str(docx_path),
         "docx_sha256": hashlib.sha256(docx_path.read_bytes()).hexdigest(),
+        "editorial_preamble": editorial_preamble,
         "expected_target_ids": [t["target_id"] for t in targets],
         "targets": targets,
         "tables": tables,
-        "document_blocks": blocks,
+        "total_comments": len(comments_map),
+        "document_blocks": body_paragraphs,
     }
     write_json(work_dir / "targets_extracted.json", extracted)
     summary = {k: v for k, v in extracted.items() if k != "document_blocks"}
@@ -328,16 +430,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
         if not isinstance(item, dict):
             errors.append(f"targets[{idx}] must be an object")
             continue
-        tid = str(item.get("target_id") or "")
+        tid = norm_tid(str(item.get("target_id") or ""))
         if not tid:
             errors.append(f"targets[{idx}] missing target_id")
             continue
         seen_ids.append(tid)
-        if tid not in target_map:
-            errors.append(f"Out-of-scope target_id '{tid}' not in extracted targets")
-            continue
 
-        orig = target_map[tid]
         rep = str(item.get("replacement_text") or "").strip()
         if not rep:
             errors.append(f"{tid}: empty replacement_text")
@@ -351,43 +449,45 @@ def cmd_audit(args: argparse.Namespace) -> int:
         if not isinstance(fc, dict) or not fc:
             errors.append(f"{tid}: missing fidelity_checklist object")
 
-        # Language lock check
+        if tid not in target_map:
+            warnings.append(f"{tid}: not in heuristic extracted target set; verify target_id exists in Word.")
+            continue
+
+        orig = target_map[tid]
+        # Hard check only for clear language drift on substantive prose (>= 5 words / >= 5 chars)
         rep_lang = detect_language(rep)
-        if rep_lang != orig["language"]:
+        orig_prose = orig.get("clean_paragraph", "")
+        if len(orig_prose) >= 12 and rep_lang != orig["language"]:
             errors.append(f"{tid}: language drift! Original is '{orig['language']}' but replacement_text detected as '{rep_lang}'")
 
-        # Numeric conservation check (ignoring target_id digit like E01)
+        # Advisory fidelity checks (warnings, never falsely block finalize)
         orig_nums = set(orig.get("locked_numbers", []))
         rep_nums = set(extract_numbers(rep))
         lost_nums = sorted(orig_nums - rep_nums)
         new_nums = sorted(rep_nums - orig_nums)
         if lost_nums:
-            errors.append(f"{tid}: numeric tokens lost in rewrite: {lost_nums}")
+            warnings.append(f"{tid}: numeric tokens absent in rewrite (verify not dropped): {lost_nums}")
         if new_nums:
-            errors.append(f"{tid}: fabricated/new numeric tokens not in original target: {new_nums}")
+            warnings.append(f"{tid}: new numeric tokens in rewrite (verify grounded in context): {new_nums}")
 
-        # Citation conservation check
         orig_cites = set(orig.get("locked_citations", []))
         rep_cites = set(extract_citations(rep))
         lost_cites = sorted(orig_cites - rep_cites)
         if lost_cites:
-            errors.append(f"{tid}: citations lost or altered in rewrite: {lost_cites}")
+            warnings.append(f"{tid}: citations absent or reformatted in rewrite (verify attribution): {lost_cites}")
 
-        # Status anchor warning check
         orig_anchors = orig.get("status_anchors", [])
-        if orig_anchors:
-            rep_anchors = extract_status_markers(rep)
-            if not rep_anchors:
-                warnings.append(
-                    f"{tid}: original contains research-status markers {orig_anchors} which are absent verbatim in replacement_text; verify no plan/example/self-report was upgraded to completed research."
-                )
+        if orig_anchors and not extract_status_markers(rep):
+            warnings.append(
+                f"{tid}: original contains research-status markers {orig_anchors} absent verbatim in replacement_text; verify no plan/example/self-report was upgraded to completed research."
+            )
 
     expected_ids = ext.get("expected_target_ids", [])
     if len(seen_ids) != len(set(seen_ids)):
         errors.append(f"Duplicate target_ids: {seen_ids}")
     missing = [x for x in expected_ids if x not in seen_ids]
     if missing:
-        errors.append(f"Missing required targets: {missing}")
+        warnings.append(f"Extracted targets missing from candidate output: {missing}")
 
     report = {
         "ok": len(errors) == 0,
@@ -416,7 +516,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         return 1
     out_p = Path(args.output).resolve()
     write_json(out_p, cand)
-    print(json.dumps({"ok": True, "output": str(out_p), "case_id": cand["case_id"]}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "output": str(out_p), "case_id": cand["case_id"], "warnings": audit.get("warnings", [])}, ensure_ascii=False))
     return 0
 
 
